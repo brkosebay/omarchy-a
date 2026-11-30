@@ -773,7 +773,12 @@ class Daemon:
             self.sleep_finished('logind')
 
     def sleep_counters(self):
-        return tuple(int((STATS / name).read_text()) for name in ('success', 'fail'))
+        # A kernel without suspend (the iPhone 5) has no suspend_stats; CanSuspend then
+        # says "na" and the machine stays dark. Reading them must not end the daemon first.
+        try:
+            return tuple(int((STATS / name).read_text()) for name in ('success', 'fail'))
+        except (OSError, ValueError):
+            return (0, 0)
 
     # --- the machine --------------------------------------------------------
     def feed(self, event, when=None):
