@@ -971,6 +971,13 @@ class Daemon:
         self.cancel.clear()
         self.begin_sleep_record()
         self.release_inhibitor()
+        if not WAKEUP_COUNT.exists():
+            # A kernel without suspend (the iPhone 5) has no wakeup_count either: arming
+            # it failed as "busy" and the machine retried every 10 s for good. Unavailable
+            # keeps it dark and locked until a key, as CanSuspend "na" does.
+            log('no suspend on this kernel: no /sys/power/wakeup_count')
+            self.post('suspend-unavailable')
+            return
         if not self.arm_wakeup():
             self.post('suspend-busy')
             return
