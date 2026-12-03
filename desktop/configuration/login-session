@@ -154,6 +154,28 @@ for video in /sys/class/video4linux/video*; do
     if [[ ${WLR_RENDERER:-} == gles2 ]]; then export MOZ_DISABLE_RDD_SANDBOX=1; fi
   fi
 done
+# A phone-sized screen (portrait width 750 px or less: iPhone 5 640, iPhone 7
+# 750) gets ~43 terminal columns from the shipped 9 pt font and 14 px padding,
+# and terminal programs such as Crush truncate their layout. Once per user, and
+# only while foot.ini still has those shipped values, take 7 pt and 6 px
+# (~56 columns). A size the user chose, or `omarchy display text size`, stays.
+foot_ini=$HOME/.config/foot/foot.ini
+foot_marker=$HOME/.local/state/omarchy/foot-small-screen
+if [[ -f $foot_ini && ! -e $foot_marker ]]; then
+  screen_width=0
+  for modes in /sys/class/drm/card*-*/modes; do
+    read -r mode < "$modes" 2> /dev/null || continue
+    [[ $mode =~ ^([0-9]+)x([0-9]+) ]] || continue
+    portrait=$(( BASH_REMATCH[1] < BASH_REMATCH[2] ? BASH_REMATCH[1] : BASH_REMATCH[2] ))
+    (( portrait > screen_width )) && screen_width=$portrait
+  done
+  if (( screen_width > 0 && screen_width <= 750 )) &&
+    grep -qx 'font=JetBrainsMono Nerd Font:size=9' "$foot_ini" && grep -qx 'pad=14x14' "$foot_ini"; then
+    sed -i -e 's/^font=JetBrainsMono Nerd Font:size=9$/font=JetBrainsMono Nerd Font:size=7/' \
+      -e 's/^pad=14x14$/pad=6x6/' "$foot_ini"
+  fi
+  mkdir -p "${foot_marker%/*}" && : > "$foot_marker"
+fi
 export PATH=/usr/local/bin:/usr/bin
 # What an update changed in the tablet user's own files (desktop/shell/migrations),
 # once each, before anything reads them; a plain `pacman -Syu` gets them here.
