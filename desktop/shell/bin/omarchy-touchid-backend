@@ -1,0 +1,82 @@
+#!/bin/bash
+
+# omarchy:summary=Print this device's Touch ID backend, or exit 1 when it has none
+# omarchy:args=[KEY]
+# omarchy:hidden=true
+
+# Touch ID on an iPhone or iPad sits behind the Secure Enclave, and Linux
+# shares it with iOS: the fingers are iOS's, and Touch ID works only after the
+# iOS passcode was entered once in this boot. The desktop (the lock screen,
+# its passcode step and the Touch ID settings) is the same on every such
+# device; what differs is named by one descriptor per backend, a key=value
+# file in /usr/lib/omarchy-a/touchid/:
+#
+#   present=PATH   a device node or file that exists where this backend is
+#                  (its reader); the backend also counts when its state
+#                  file exists
+#   state=PATH     the backend's state file (docs/touchid.md, "State file")
+#   unlock=PATH    the root helper that takes the iOS passcode on stdin and
+#                  turns Touch ID on for this boot, run through pkexec
+#   enrol=PATH     the root helper that adds a finger to iOS's set with the
+#                  passcode on stdin, run through pkexec (optional: without
+#                  it the desktop offers no enrolment)
+#   system=NAME    what the device's own system is called in the texts
+#                  (optional: iPadOS on an iPad, else iOS, from the model)
+#
+# Only absolute paths are taken; nothing in a descriptor is run as code.
+# Descriptors are read in name order and the first present one wins. This
+# prints the chosen backend's keys, or with KEY only that value, and exits 0;
+# without a present backend it prints nothing and exits 1 (2 on a bad call).
+
+set -u
+
+backends=/usr/lib/omarchy-a/touchid
+# A test points this at fake descriptors. Root ignores it, so sudo and pkexec
+# callers always read the real ones.
+if (( EUID != 0 )) && [[ -n ${OMARCHY_TOUCHID_BACKENDS:-} ]]; then
+  backends=$OMARCHY_TOUCHID_BACKENDS
+fi
+
+key=${1:-}
+case $key in
+  "" | name | state | unlock | enrol | system) ;;
+  *) echo "Usage: omarchy-touchid-backend [name|state|unlock|enrol|system]" >&2; exit 2 ;;
+esac
+
+# iPadOS on an iPad, iOS on everything else (iPhone, iPod touch).
+device_system() {
+  local model=""
+  [[ -r /proc/device-tree/model ]] && model=$(tr -d '\0' </proc/device-tree/model 2>/dev/null)
+  [[ $model == *[Ii][Pp][Aa][Dd]* ]] && echo iPadOS || echo iOS
+}
+
+shopt -s nullglob
+for descriptor in "$backends"/*.conf; do
+  [[ -f $descriptor && -r $descriptor ]] || continue
+  name=${descriptor##*/}
+  name=${name%.conf}
+  [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || continue
+  present="" state="" unlock="" enrol="" system=""
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    [[ $line == \#* || $line != *=* ]] && continue
+    field=${line%%=*}
+    value=${line#*=}
+    case $field in
+      present | state | unlock | enrol)
+        [[ $value == /* && $value != *[[:space:]]* ]] && printf -v "$field" '%s' "$value"
+        ;;
+      system) [[ $value =~ ^[A-Za-z0-9.\ ]{1,24}$ ]] && system=$value ;;
+    esac
+  done <"$descriptor"
+  [[ -n $state && -n $unlock ]] || continue
+  [[ ( -n $present && -e $present ) || -e $state ]] || continue
+  [[ -n $system ]] || system=$(device_system)
+  if [[ -n $key ]]; then
+    printf '%s\n' "${!key}"
+  else
+    printf 'name=%s\nstate=%s\nunlock=%s\nenrol=%s\nsystem=%s\n' "$name" "$state" "$unlock" "$enrol" "$system"
+  fi
+  exit 0
+done
+exit 1

@@ -1,0 +1,61 @@
+#!/bin/bash
+
+# omarchy:summary=Print the state of Touch ID shared with iOS, or state=off
+# omarchy:args=[KEY]
+# omarchy:hidden=true
+
+# Where Linux shares the Secure Enclave with iOS (or iPadOS), the device's
+# Touch ID backend (omarchy-touchid-backend) writes its state to one
+# world-readable key=value file. No backend, or a missing file, means the same
+# as state=off: Touch ID is not shared here. This prints the file's values
+# checked and in a fixed form, or with KEY only that value.
+#
+# Exit 0 in shared mode (any state but off), 1 when off, 2 on a bad call.
+# An unreadable or unknown state prints state=unknown and still exits 0: the
+# device is in shared mode, but nothing may be offered on a guess.
+
+set -u
+
+state_file=$(omarchy-touchid-backend state 2>/dev/null) || state_file=""
+
+key=${1:-}
+case $key in
+  "" | state | detail | failed_attempts | backoff_seconds | retries_allowed | fingers) ;;
+  *) echo "Usage: omarchy-touchid-state [state|detail|failed_attempts|backoff_seconds|retries_allowed|fingers]" >&2; exit 2 ;;
+esac
+
+state=off detail="" failed_attempts=0 backoff_seconds=0 retries_allowed=0 fingers=0
+if [[ -n $state_file && -e $state_file ]]; then
+  state=unknown
+  if [[ -r $state_file ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      line=${line%$'\r'}
+      name=${line%%=*}
+      [[ $line == *=* ]] || continue
+      value=${line#*=}
+      case $name in
+        state)
+          case $value in
+            off | preparing | needs-passcode | unlocking | ready | wrong-passcode | backoff | failed) state=$value ;;
+            *) state=unknown ;;
+          esac
+          ;;
+        # Shown to the owner: printable characters only, and short.
+        detail) detail=$(LC_ALL=C tr -cd '[:print:]' <<<"$value" | cut -c1-160) ;;
+        failed_attempts | backoff_seconds | fingers)
+          [[ $value =~ ^[0-9]{1,6}$ ]] && printf -v "$name" '%d' "$((10#$value))"
+          ;;
+        retries_allowed) [[ $value == 1 ]] && retries_allowed=1 ;;
+      esac
+    done <"$state_file"
+  fi
+fi
+
+if [[ -n $key ]]; then
+  printf '%s\n' "${!key}"
+else
+  printf 'state=%s\ndetail=%s\nfailed_attempts=%s\nbackoff_seconds=%s\nretries_allowed=%s\nfingers=%s\n' \
+    "$state" "$detail" "$failed_attempts" "$backoff_seconds" "$retries_allowed" "$fingers"
+fi
+
+[[ $state != off ]]
