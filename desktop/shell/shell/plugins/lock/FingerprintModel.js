@@ -62,6 +62,13 @@ function inResumeGrace(nowMs, resumedAtMs) {
   return elapsed >= 0 && elapsed < RESUME_GRACE_MS
 }
 
+// Touch ID shared with iOS (TouchIdModel.view of the Touch ID backend's state):
+// fprintd can match only once the iOS passcode turned it on in this boot.
+// "hidden" is a device not in shared mode, where nothing changes.
+function sharedModeAllows(touchIdView) {
+  return touchIdView === "hidden" || touchIdView === "ready"
+}
+
 // A few consecutive misses avoid reporting a single claim conflict.
 function isUnavailable(streak) {
   return streak >= UNAVAILABLE_AFTER
@@ -83,6 +90,7 @@ if (typeof module !== "undefined") {
     RESUME_GRACE_MS: RESUME_GRACE_MS,
     spannedSleep: spannedSleep,
     classifyProbe: classifyProbe,
+    sharedModeAllows: sharedModeAllows,
     inResumeGrace: inResumeGrace,
     retryDelayMs: retryDelayMs,
     nextStreak: nextStreak,

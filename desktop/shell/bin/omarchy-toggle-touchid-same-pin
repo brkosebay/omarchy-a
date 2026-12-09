@@ -1,0 +1,32 @@
+#!/bin/bash
+
+# omarchy:summary=Use the screen lock PIN as the iOS passcode to turn on Touch ID after a restart
+# omarchy:args=[on|off]
+# omarchy:hidden=true
+
+# On by default, as on iOS, where the passcode entered once after a restart
+# unlocks the device and turns Touch ID on. The lock screen hands the PIN it
+# just accepted to the iOS unlock, once per boot: only after its own PAM
+# check accepted the PIN, so a mistyped PIN never costs an iOS attempt, and
+# only while no iOS attempt has failed yet. If the PIN is not the iOS
+# passcode, that one try counts against iOS's limit, the hand-over turns
+# itself off (omarchy-touchid-unlock --handover) and the desktop asks for the
+# iOS passcode instead.
+#
+# Stored as the touchid-same-pin-off toggle (present = off), so on is the
+# default for everyone who never chose. An earlier opt-in flag
+# (touchid-same-pin) means on as well and is removed when turned off.
+set -euo pipefail
+[[ $# == 0 || $1 == on || $1 == off ]] || { echo 'Usage: omarchy-toggle-touchid-same-pin [on|off]' >&2; exit 2; }
+toggles=$HOME/.local/state/omarchy/toggles
+mkdir -p "$toggles"
+want=${1:-}
+if [[ -z $want ]]; then
+  [[ -e $toggles/touchid-same-pin-off ]] && want=on || want=off
+fi
+if [[ $want == off ]]; then
+  : >"$toggles/touchid-same-pin-off"
+  rm -f "$toggles/touchid-same-pin"
+else
+  rm -f "$toggles/touchid-same-pin-off"
+fi

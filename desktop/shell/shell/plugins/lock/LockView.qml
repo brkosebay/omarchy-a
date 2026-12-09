@@ -18,6 +18,10 @@ Item {
   property bool fingerprintUnavailable: false
   property bool authenticatingPassword: false
   property string failureMessage: ""
+  // A plain line for the failure's place when there is no failure (Touch ID
+  // shared with iOS: what the passcode will do after a restart). Shown in
+  // keypad mode too.
+  property string noticeText: ""
   property int failedAttempts: 0
   property bool inputEnabled: true
   property bool loadBackground: true
@@ -566,12 +570,15 @@ Item {
           // failure, and one appears inside it without moving anything.
           height: root.touchPin ? root.pt("stack") : root.pt("message")
           textFormat: Text.PlainText
-          text: root.errorState ? root.failureMessage
-            : (root.fingerprintConfigured && root.fingerprintUnavailable && !root.touchPin ? Commons.I18n.t("lock.fingerprintUnavailable") : "")
-          color: root.failureColor
+          readonly property string fingerprintMessage: root.fingerprintConfigured && root.fingerprintUnavailable && !root.touchPin
+            ? Commons.I18n.t("lock.fingerprintUnavailable") : ""
+          // A failure always wins; the notice is not an error.
+          readonly property bool notice: !root.errorState && fingerprintMessage.length === 0 && root.noticeText.length > 0
+          text: root.errorState ? root.failureMessage : (fingerprintMessage.length > 0 ? fingerprintMessage : root.noticeText)
+          color: notice ? Commons.Color.lock.text : root.failureColor
           font.family: Style.font.family
           font.pixelSize: root.pt("failure")
-          font.bold: true
+          font.bold: !notice
           horizontalAlignment: Text.AlignHCenter
           verticalAlignment: Text.AlignVCenter
           wrapMode: Text.Wrap

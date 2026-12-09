@@ -94,6 +94,14 @@ The plugin sets `keepLoaded: true` so a plugin hot-reload (for example
 an installed bar widget changing on disk) does not destroy the lock
 client while Hyprland still holds the session lock.
 
+With Touch ID shared with iOS (a Touch ID backend, `omarchy-touchid-backend`,
+whose state is not `off`), the lock also owns `TouchId.qml`: the hand-over of
+the accepted screen PIN that turns Touch ID on after a restart, the
+lock-styled passcode step for when that cannot work, and its IPC target
+`touchid` (`open`, `status`). It lives in this authentication service, which
+the shell does not publish to other plugins, so the passcode and the calls
+that spend an iOS attempt stay out of their reach. See `docs/touchid.md`.
+
 ## Polkit agent
 
 Theme-aware authentication dialog for privileged actions. It uses

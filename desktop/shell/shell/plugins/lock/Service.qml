@@ -45,6 +45,10 @@ Item {
   readonly property var notificationService: shell ? shell.firstPartyServiceFor("omarchy.notifications") : null
   readonly property bool focusMode: notificationService ? notificationService.doNotDisturb === true : false
   property bool fingerprintConfigured: false
+  // Touch ID shared with iOS works only after the iOS passcode turned
+  // it on in this boot. Until the backend says ready, fprintd has nothing
+  // to match, so the lock neither asks it nor shows a fingerprint hint.
+  readonly property bool fingerprintAllowed: FingerprintModel.sharedModeAllows(touchId.viewName)
   property int fingerprintUnreachedStreak: 0
   property bool fingerprintAttemptReachedDevice: false
   property bool fingerprintAttemptFastError: false
@@ -231,6 +235,18 @@ Item {
   }
 
   function refreshFingerprintStatus() {
+    if (!fingerprintAllowed) {
+      applyFingerprintProbe("no")
+      return
+    }
+    // Shared with iOS and ready: the Touch ID backend's state file already says
+    // how many fingers fprintd has (it writes fprintd's store just before
+    // ready), so fprintd is not asked. Its answer depends on this process
+    // being polkit's active local session, which a read-only check should not.
+    if (touchId.sharedMode) {
+      if (!sharedFingerprintCheckProc.running) sharedFingerprintCheckProc.running = true
+      return
+    }
     fingerprintConfig.reload()
     fingerprintConfig.text()
   }
@@ -247,9 +263,20 @@ Item {
     }
   }
 
+  // The hand-over of the screen PIN to the iOS unlock: called only from
+  // PAM's success branch, with the PIN PAM has just accepted. TouchId decides
+  // whether to send it (on, needs-passcode, no failed attempt, once per boot);
+  // otherwise it is dropped here and the passcode step asks later.
+  function forwardPinToTouchId(secret) {
+    touchId.forwardScreenPin(secret)
+  }
+
   // Only definitive enrollment results may disable authentication.
   function applyFingerprintProbe(text) {
-    var status = FingerprintModel.classifyProbe(text)
+    applyFingerprintStatus(FingerprintModel.classifyProbe(text))
+  }
+
+  function applyFingerprintStatus(status) {
     if (status === "unknown") {
       if (fingerprintConfigured) return
       fingerprintProbeStreak += 1
@@ -312,6 +339,8 @@ Item {
 
     resetAuthenticationState()
     lockRequested = true
+    // The state file may have appeared since it was last read.
+    touchId.reread()
     armBlankTimer()
     logEvent("lock-requested")
     queueSessionLock()
@@ -340,6 +369,7 @@ Item {
     }
     if (!unlockedProcess.running) unlockedProcess.running = true
     runWake()
+    touchId.noteSessionUnlocked()
   }
 
   function armBlankTimer(delayMs) {
@@ -490,6 +520,7 @@ Item {
 
   function startFingerprint() {
     if (!lockRequested || !sessionLock.secure || !fingerprintConfigured || fingerprintPaused) return
+    if (!fingerprintAllowed) return
     if (fingerprintPam.active || fingerprintAuthenticating) return
 
     fingerprintAuthenticating = true
@@ -620,6 +651,8 @@ Item {
         authenticatingPassword: root.authenticatingPassword
         failureMessage: root.failureMessage
         failedAttempts: root.failedAttempts
+        // Shared Touch ID: what the passcode does, in place of a fingerprint hint.
+        noticeText: touchId.lockNoticeKey.length > 0 ? touchId.t(touchId.lockNoticeKey) : ""
         inputEnabled: root.lockRequested
         loadBackground: root.locked
         passwordText: root.enteredPassword
@@ -694,12 +727,19 @@ Item {
     onPamMessage: root.respondToPasswordPrompt()
 
     onCompleted: function(result) {
+      var accepted = root.pendingPassword
       root.authenticatingPassword = false
       root.pendingPassword = ""
 
       if (!root.lockRequested) return
-      if (result === PamResult.Success) root.finishUnlock()
-      else root.handlePasswordFailure()
+      if (result === PamResult.Success) {
+        root.forwardPinToTouchId(accepted)
+        accepted = ""
+        root.finishUnlock()
+      } else {
+        accepted = ""
+        root.handlePasswordFailure()
+      }
     }
 
     onError: function(error) {
@@ -856,6 +896,16 @@ Item {
     onExited: root.applyFingerprintProbe(fingerprintCheckStdout.text)
   }
 
+  // Shared mode: whether the lock's fingerprint PAM service is configured;
+  // the state file gives the fingers.
+  Process {
+    id: sharedFingerprintCheckProc
+    command: ["test", "-f", "/etc/pam.d/omarchy-lock-fingerprint"]
+    onExited: function(exitCode) {
+      root.applyFingerprintStatus(touchId.fingerprintStatus(exitCode === 0))
+    }
+  }
+
   // Retries a probe that could not reach fprintd, paced like the attempt
   // retries so a daemon that stays unreachable is asked about ever less often.
   Timer {
@@ -998,6 +1048,22 @@ Item {
     command: ["sh", "-c", "mkdir -p \"${1%/*}\" && : > \"$1\"", "sh", root.firstLockMark]
   }
 
+  // Touch ID shared with iOS: the state watch, the passcode step and the
+  // unlock helper. Kept inside this authentication service, which the shell
+  // does not publish to other plugins, so neither the passcode nor the
+  // functions that spend an iOS attempt are reachable from them.
+  TouchId {
+    id: touchId
+    screenLocked: root.locked
+    backgroundPath: root.backgroundPath
+    videoPosterPath: root.videoPosterPath
+    backgroundVersion: root.backgroundVersion
+    onViewNameChanged: {
+      root.logEvent("touchid=" + viewName)
+      root.refreshFingerprintStatus()
+    }
+  }
+
   FileView {
     path: "/etc/pam.d/omarchy-lock-password"
     watchChanges: true
@@ -1110,6 +1176,8 @@ Item {
         passwordPam: root.passwordPamConfigured,
         fingerprint: root.fingerprintConfigured,
         fingerprintUnavailable: root.fingerprintUnavailable,
+        touchId: touchId.viewName,
+        touchIdNotice: touchId.lockNoticeKey,
         authenticating: root.authenticating,
         lastEvent: root.lastEvent,
         lastEventAt: root.lastEventAt

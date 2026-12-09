@@ -1,9 +1,10 @@
 #!/bin/bash
 
 # omarchy:summary=Turn on Touch ID shared with iOS: the iOS passcode on stdin goes to the backend's helper
+# omarchy:args=[--handover]
 # omarchy:hidden=true
 
-# Usage: omarchy-touchid-unlock < passcode
+# Usage: omarchy-touchid-unlock [--handover] < passcode
 #
 # The passcode is never read here. This script only takes a lock and starts
 # the root helper, which inherits the same stdin, so the passcode never
@@ -13,13 +14,29 @@
 # Exit codes are the helper's: 0 ready, 7 wrong passcode, 4 stopped,
 # 5 no consent. 75: another unlock is already running, so nothing was sent.
 # 76: Touch ID is not waiting for the passcode now, so nothing was sent.
+# 77 (--handover only): the hand-over is off, so nothing was sent.
 # The helper's last line is "RESULT state=... failed_attempts=N backoff_seconds=N".
 # 3: this device has no Touch ID backend, so nothing was sent.
+#
+# --handover: the passcode is the screen lock PIN the lock screen just
+# accepted, sent on the person's behalf. The hand-over is switched off (the
+# touchid-same-pin-off toggle) before the helper starts, and switched on again
+# only when the attempt cannot have been a wrong passcode. So a PIN that is not
+# the iOS passcode costs one iOS attempt at most, ever, even if the shell dies
+# while the helper runs.
 #
 # Every attempt counts against iOS's own failed-passcode counter. Nothing
 # here retries: one call, one attempt, at most.
 
 set -u
+
+handover=0
+if [[ ${1:-} == --handover && $# == 1 ]]; then
+  handover=1
+elif (( $# != 0 )); then
+  echo "Usage: omarchy-touchid-unlock [--handover] < passcode" >&2
+  exit 2
+fi
 
 if [[ -t 0 ]]; then
   echo "omarchy-touchid-unlock reads the passcode from stdin, not from a terminal" >&2
@@ -60,8 +77,33 @@ if [[ ! ( $state == needs-passcode || ( $state == wrong-passcode && $retries == 
   exit 76
 fi
 
+handover_off=$HOME/.local/state/omarchy/toggles/touchid-same-pin-off
+if (( handover )); then
+  # Turned off (by the person, or after a wrong PIN) since the shell last
+  # looked: the disk decides, not the shell's copy.
+  if [[ -e $handover_off ]]; then
+    echo "RESULT state=$state failed_attempts=$(omarchy-touchid-state failed_attempts || true) backoff_seconds=0"
+    exit 77
+  fi
+  mkdir -p "${handover_off%/*}" && : >"$handover_off" || {
+    echo "Cannot record the hand-over before the attempt; nothing was sent" >&2
+    exit 4
+  }
+fi
+
 # How the helper becomes root: a polkit action of the backend's package for
 # exactly this path (the active local session, no password: the passcode is
 # the authentication).
 pkexec "$helper"
-exit $?
+status=$?
+
+# On again only when no iOS attempt can have failed: Touch ID is on (0), the
+# device is not in shared mode (5), or pkexec refused before the helper ran
+# (126 not authorised, 127 authorisation failed). A wrong passcode (7), a stop
+# (4) or anything unexpected keeps it off.
+if (( handover )); then
+  case $status in
+    0 | 5 | 126 | 127) rm -f "$handover_off" ;;
+  esac
+fi
+exit $status
