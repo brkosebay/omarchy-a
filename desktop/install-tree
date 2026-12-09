@@ -22,7 +22,8 @@ omarchy=$root/usr/share/omarchy
 for input in "$build/wvkbd-mobintl" "$build/wtype" "$build/wtype.LICENSE" "$build/arch-ipad-auto-brightness" "$build/arch-ipad-rotate-output" "$build/omarchy-keyboard" "$build/omarchy-powerctl" "$build/omarchy-mute-switch" "$build/omarchy-powerd" "$build/omarchy-bluetooth-pair" "$build/omarchy-desktop-ready" "$build/omarchy-rotation-lock" "$build/omarchy-launcher-recent-files" "$build/omarchy-render-labwc-theme" "$build/omarchy-render-labwc-buttons" "$build/omarchy-shell-ipc" "$upstream/themes" "$upstream/bin" \
     "$upstream/themes/tokyo-night/colors.toml" "$upstream/icons/papercraft" "$upstream/applications/foot.desktop" "$upstream/default/hypr/toggles/bar-glassy.lua" \
     "$upstream/default/i18n/en/cli.json" "$upstream/install/helpers/as-root.sh" "$upstream/install/helpers/browser-policy.sh" \
-    "$upstream/default/chromium/policies/omarchy.json" "$upstream/default/firefox/policies.json" "$upstream/config/chromium-flags.conf"; do
+    "$upstream/default/chromium/policies/omarchy.json" "$upstream/default/firefox/policies.json" "$upstream/config/chromium-flags.conf" \
+    "$upstream/default/systemd/system-sleep/fprintd-resume" "$upstream/default/systemd/system/fprintd.service.d/10-stop-timeout.conf"; do
   [[ -e $input ]] || { echo "Missing input: $input" >&2; exit 1; }
 done
 umask 022
@@ -102,6 +103,11 @@ cp -RP "$upstream/icons" "$omarchy/icons"
 # Upstream's glassy-bar toggle: labwc never reads it, but omarchy-bar puts it
 # where Hyprland would, and refuses the Glassy background without it.
 put "$upstream/default/hypr/toggles/bar-glassy.lua" "$omarchy/default/hypr/toggles/bar-glassy.lua"
+# Upstream's fingerprint resume files: omarchy-apply-lock installs them from
+# here when it turns on fingerprint unlock, and fails without them.
+put "$upstream/default/systemd/system-sleep/fprintd-resume" "$omarchy/default/systemd/system-sleep/fprintd-resume" 755
+put "$upstream/default/systemd/system/fprintd.service.d/10-stop-timeout.conf" \
+    "$omarchy/default/systemd/system/fprintd.service.d/10-stop-timeout.conf"
 # Drawings for the tablet's own apps, in upstream's sets: Firefox, the
 # default browser, is upstream's own drawing from its quattro branch
 # (a5874a35ffd4), which our pinned version does not have yet; Camera

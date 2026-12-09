@@ -75,6 +75,10 @@ def inputs(base):
         (upstream / 'bin' / command).write_text('#!/bin/bash\n' + sources)
     (upstream / 'default/hypr/toggles').mkdir(parents=True)
     (upstream / 'default/hypr/toggles/bar-glassy.lua').write_text('-- glassy\n')
+    (upstream / 'default/systemd/system-sleep').mkdir(parents=True)
+    (upstream / 'default/systemd/system-sleep/fprintd-resume').write_text('#!/bin/bash\n# resume\n')
+    (upstream / 'default/systemd/system/fprintd.service.d').mkdir(parents=True)
+    (upstream / 'default/systemd/system/fprintd.service.d/10-stop-timeout.conf').write_text('[Service]\n')
     # Upstream's own version file is stale (4.0.0.alpha even at 4.6 RCs).
     (upstream / 'version').write_text('4.0.0.alpha\n')
     # Upstream's command texts: an English text ours words the same, one only

@@ -132,6 +132,11 @@ class PackageStagingTests(unittest.TestCase):
         self.assertTrue(mode(omarchy / 'default/labwc/autostart') & 0o111)
         self.assertTrue((skel / '.local/share/applications/foot.desktop').is_file())
         self.assertTrue((omarchy / 'applications/foot.desktop').is_file())
+        # The resume files upstream's omarchy-apply-lock installs from the
+        # Omarchy tree when it turns on fingerprint unlock (0.4.6 lacked them).
+        self.assertEqual(mode(omarchy / 'default/systemd/system-sleep/fprintd-resume'), 0o755)
+        self.assertEqual(mode(omarchy / 'default/systemd/system/fprintd.service.d/10-stop-timeout.conf'), 0o644)
+
         # The compiled helpers and the extension.
         self.assertEqual(mode(omarchy / 'trials/wvkbd-mobintl-v0.20-font18-special15-state'), 0o755)
         self.assertEqual(mode(target / 'usr/libexec/omarchy-wtype'), 0o755)
