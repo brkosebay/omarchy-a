@@ -1,0 +1,67 @@
+#!/bin/bash
+
+# omarchy:summary=Turn on Touch ID shared with iOS: the iOS passcode on stdin goes to the backend's helper
+# omarchy:hidden=true
+
+# Usage: omarchy-touchid-unlock < passcode
+#
+# The passcode is never read here. This script only takes a lock and starts
+# the root helper, which inherits the same stdin, so the passcode never
+# reaches an argument list, the environment, a log or a file on the way.
+# Send it without a trailing newline and close stdin.
+#
+# Exit codes are the helper's: 0 ready, 7 wrong passcode, 4 stopped,
+# 5 no consent. 75: another unlock is already running, so nothing was sent.
+# 76: Touch ID is not waiting for the passcode now, so nothing was sent.
+# The helper's last line is "RESULT state=... failed_attempts=N backoff_seconds=N".
+# 3: this device has no Touch ID backend, so nothing was sent.
+#
+# Every attempt counts against iOS's own failed-passcode counter. Nothing
+# here retries: one call, one attempt, at most.
+
+set -u
+
+if [[ -t 0 ]]; then
+  echo "omarchy-touchid-unlock reads the passcode from stdin, not from a terminal" >&2
+  exit 2
+fi
+
+# The backend's root helper, from its descriptor (omarchy-touchid-backend).
+helper=$(omarchy-touchid-backend unlock 2>/dev/null) || helper=""
+if [[ -z $helper ]]; then
+  echo "This device has no Touch ID backend" >&2
+  exit 3
+fi
+
+# One attempt in flight per user, shared with omarchy-touchid-enrol: a second
+# caller gets 75 and sends nothing.
+# This shell holds the lock on fd 9 until the helper has exited: pkexec and
+# sudo close inherited descriptors above 2, so the helper runs as a child, not
+# through exec. It still gets this script's stdin.
+lock_dir=${XDG_RUNTIME_DIR:-/run/user/$EUID}
+if [[ ! -d $lock_dir || ! -w $lock_dir ]]; then
+  echo "No private runtime directory for the unlock lock" >&2
+  exit 4
+fi
+exec 9>"$lock_dir/omarchy-touchid.lock"
+if ! flock -n 9; then
+  echo "RESULT state=busy failed_attempts=0 backoff_seconds=0"
+  exit 75
+fi
+
+# The helper takes the passcode only while the service waits for it: at
+# needs-passcode, or after a wrong one while retries are allowed. Any other
+# time it blocks (the boot-time prepare is still running) or refuses, so
+# nothing is started then, and the passcode stays unread on stdin.
+state=$(omarchy-touchid-state state) || true
+retries=$(omarchy-touchid-state retries_allowed) || true
+if [[ ! ( $state == needs-passcode || ( $state == wrong-passcode && $retries == 1 ) ) ]]; then
+  echo "RESULT state=${state:-unknown} failed_attempts=$(omarchy-touchid-state failed_attempts || true) backoff_seconds=$(omarchy-touchid-state backoff_seconds || true)"
+  exit 76
+fi
+
+# How the helper becomes root: a polkit action of the backend's package for
+# exactly this path (the active local session, no password: the passcode is
+# the authentication).
+pkexec "$helper"
+exit $?
