@@ -77,6 +77,11 @@ touchid_state_text() {
   esac
 }
 
+# A finger can be added once Touch ID is on, where the backend can enrol.
+touchid_enrol_offered() {
+  [[ $(omarchy-touchid-state state 2>/dev/null) == ready && -n $(omarchy-touchid-backend enrol 2>/dev/null) ]]
+}
+
 touchid_passcode_offered() {
   local state retries
   state=$(omarchy-touchid-state state) || true
@@ -129,8 +134,9 @@ touchid_shared_settings() {
     omarchy-toggle-enabled touchid-same-pin-off && same_pin=off || same_pin=on
 
     echo -e "\e[32mTouch ID is shared with ${touchid_system}.\e[0m"
-    echo "Fingers are managed in ${touchid_system} (Settings, Touch ID & Passcode)."
-    echo "Linux reads them again at every restart."
+    echo "Fingers are ${touchid_system}'s: Linux reads them again at every restart."
+    echo "Add one here with the ${touchid_system} passcode; remove them in ${touchid_system}"
+    echo "(Settings, Touch ID & Passcode)."
     echo
     echo "  Touch ID:            $(touchid_state_text "$state")"
     [[ $state == failed && -n $detail ]] && echo "  Reason:              $detail"
@@ -146,6 +152,7 @@ touchid_shared_settings() {
     [[ -t 0 ]] || return 0
 
     touchid_passcode_offered && echo "  p) Enter the ${touchid_system} passcode"
+    touchid_enrol_offered && echo "  a) Add a fingerprint (on the desktop)"
     if [[ $pam == on ]]; then echo "  f) Turn fingerprint unlock off"; else echo "  f) Turn fingerprint unlock on"; fi
     if [[ $same_pin == on ]]; then
       echo "  s) Turn off \"Use my screen lock PIN as the ${touchid_system} passcode\""
@@ -162,6 +169,15 @@ touchid_shared_settings() {
     echo
     case $choice in
       p) touchid_passcode_offered && touchid_enter_passcode ;;
+      a)
+        # The passcode and the touches are asked for on the desktop, in the
+        # lock's passcode step: no terminal enrolment.
+        if touchid_enrol_offered && [[ $(omarchy-shell touchid enrol 2>/dev/null) == "ok" ]]; then
+          echo "Adding a fingerprint on the desktop."
+        else
+          echo -e "\e[33mAdding a fingerprint needs the desktop's Touch ID step, which did not answer.\e[0m"
+        fi
+        ;;
       f)
         if [[ $pam == on ]]; then
           omarchy-remove-security-fingerprint || true

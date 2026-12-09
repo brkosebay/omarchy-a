@@ -284,6 +284,142 @@ function keypadAppend(current, digit) {
   return c + digit
 }
 
+// Adding a finger to iOS's set (omarchy-touchid-enrol). The Secure Enclave
+// takes a new finger only with a token made from the iOS passcode, so the
+// passcode step asks for it, and the backend's helper does the enrolment.
+// A wrong passcode spends an iOS attempt and allows no second try in this
+// boot; nothing here retries.
+var ENROL_EXIT_DONE = 0
+var ENROL_EXIT_REFUSED = 4
+var ENROL_EXIT_NOT_SHARED = 5
+var ENROL_EXIT_WRONG = 7
+var ENROL_EXIT_UNFINISHED = 8
+var ENROL_EXIT_CANCELLED = 9
+var ENROL_EXIT_NO_HELPER = 3
+var ENROL_EXIT_BUSY = 75
+var ENROL_EXIT_NOT_READY = 76
+var ENROL_PHASES = ["checking", "passcode", "touch", "saving", "writing", "confirming", "done"]
+var ENROL_RESULTS = ["done", "refused", "not-shared", "wrong-passcode", "stopped", "cancelled", "unfinished", "busy"]
+
+// Enrolment is offered once Touch ID is on, where the backend has a helper
+// for it, and not after a stop that wants a restart first.
+function canEnrol(s, backend, blockedThisBoot) {
+  return view(s) === "ready" && !!backend && String(backend.enrol || "").length > 0 && blockedThisBoot !== true
+}
+
+function canSubmitEnrol(s, backend, blockedThisBoot, inFlight, passcode) {
+  return canEnrol(s, backend, blockedThisBoot) && !inFlight && String(passcode || "").length > 0
+}
+
+// What goes to the helper's stdin first: the passcode, newline-terminated
+// (stdin then stays open for "cancel"). A passcode with a line break could
+// not be sent whole, so it is refused here.
+function enrolInput(passcode) {
+  var p = String(passcode || "")
+  if (p.length === 0 || /[\r\n]/.test(p)) return ""
+  return p + "\n"
+}
+
+function words(text) {
+  var out = {}
+  var parts = String(text || "").trim().split(/\s+/)
+  for (var i = 0; i < parts.length; i++) {
+    var eq = parts[i].indexOf("=")
+    if (eq > 0) out[parts[i].slice(0, eq)] = parts[i].slice(eq + 1)
+  }
+  return out
+}
+
+// One line of the helper's stdout:
+//   { kind: "phase", phase }
+//   { kind: "touch", n, of, percent, guidance, taken }
+//   { kind: "result", result, uuid, fingers, again, detail }
+// or null for anything else.
+function parseEnrolLine(line) {
+  var text = String(line || "").replace(/\r$/, "")
+  if (text.indexOf("ENROL ") === 0) {
+    var w = words(text.slice(6))
+    if (w.phase !== undefined) return { kind: "phase", phase: ENROL_PHASES.indexOf(w.phase) >= 0 ? w.phase : "unknown" }
+    if (w.touch !== undefined) {
+      var guidance = ["place", "lift", "hold", "none"].indexOf(w.guidance) >= 0 ? w.guidance : "none"
+      return { kind: "touch", n: count(w.touch), of: count(w.of), percent: Math.min(100, count(w.percent)),
+               guidance: guidance, taken: w.taken !== "0" }
+    }
+    return null
+  }
+  if (text.indexOf("RESULT ") === 0) {
+    var cut = text.indexOf(" detail=")
+    var head = cut >= 0 ? text.slice(7, cut) : text.slice(7)
+    var r = words(head)
+    if (r.enrol === undefined) return null
+    var again = ["now", "reboot", "ipados"].indexOf(r.again) >= 0 ? r.again : "now"
+    return { kind: "result", result: ENROL_RESULTS.indexOf(r.enrol) >= 0 ? r.enrol : "unknown",
+             uuid: /^[0-9a-fA-F]{32}$/.test(r.uuid || "") ? r.uuid : "", fingers: count(r.fingers),
+             again: again, detail: cut >= 0 ? clean(text.slice(cut + 8)) : "" }
+  }
+  return null
+}
+
+// The outcome of an enrolment, from the exit code and the RESULT line (the
+// line wins where it says more): the step's message key, whether it is an
+// error, whether enrolment stays closed until a restart, and whether the
+// person must restart Linux and unlock here before starting iOS.
+function enrolOutcome(code, result) {
+  var r = result || { result: "", again: "now", detail: "" }
+  var out = { message: "touchid.enrolStopped", error: true, blockedThisBoot: false, unfinished: false,
+              startSystemFirst: false, detail: r.detail || "" }
+  var name = r.result
+  if (!name) {
+    name = ({ 0: "done", 4: "stopped", 5: "not-shared", 7: "wrong-passcode", 8: "unfinished", 9: "cancelled",
+              3: "refused", 75: "busy", 76: "refused" })[code] || "unknown"
+  }
+  switch (name) {
+    case "done":
+      out.message = "touchid.enrolDone"; out.error = false; out.startSystemFirst = true; break
+    case "refused":
+      out.message = "touchid.enrolRefused"; break
+    case "not-shared":
+      out.message = "touchid.noConsent"; break
+    case "wrong-passcode":
+      out.message = "touchid.enrolWrongPasscode"; out.blockedThisBoot = true; break
+    case "cancelled":
+      out.message = "touchid.enrolCancelled"; out.blockedThisBoot = true; break
+    case "unfinished":
+      out.message = "touchid.enrolUnfinished"; out.blockedThisBoot = true; out.unfinished = true; break
+    case "busy":
+      out.message = "touchid.busy"; break
+    case "stopped":
+    default:
+      out.message = "touchid.enrolStopped"; out.blockedThisBoot = true; break
+  }
+  if (r.again === "reboot") out.blockedThisBoot = true
+  if (r.again === "ipados") out.startSystemFirst = true
+  if (code === ENROL_EXIT_UNFINISHED) { out.unfinished = true; out.blockedThisBoot = true; out.message = "touchid.enrolUnfinished" }
+  return out
+}
+
+// What the step says while the helper runs (an i18n key).
+function enrolPhaseText(phase, touch) {
+  switch (phase) {
+    case "checking":
+    case "passcode": return "touchid.enrolChecking"
+    case "touch":
+      if (touch && touch.taken === false) return "touchid.enrolTouchAgain"
+      if (touch && touch.guidance === "lift") return "touchid.enrolLift"
+      return "touchid.enrolTouch"
+    case "saving":
+    case "writing":
+    case "confirming": return "touchid.enrolSaving"
+    case "done": return "touchid.enrolDone"
+  }
+  return "touchid.enrolChecking"
+}
+
+// "cancel" is honoured only until the last touch is taken.
+function canCancelEnrol(phase) {
+  return phase === "checking" || phase === "passcode" || phase === "touch" || phase === ""
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
     STATES: STATES,
@@ -312,6 +448,18 @@ if (typeof module !== "undefined") {
     exitOutcome: exitOutcome,
     backoffRemaining: backoffRemaining,
     formatDuration: formatDuration,
-    keypadAppend: keypadAppend
+    keypadAppend: keypadAppend,
+    ENROL_EXIT_DONE: ENROL_EXIT_DONE,
+    ENROL_EXIT_REFUSED: ENROL_EXIT_REFUSED,
+    ENROL_EXIT_WRONG: ENROL_EXIT_WRONG,
+    ENROL_EXIT_UNFINISHED: ENROL_EXIT_UNFINISHED,
+    ENROL_EXIT_CANCELLED: ENROL_EXIT_CANCELLED,
+    canEnrol: canEnrol,
+    canSubmitEnrol: canSubmitEnrol,
+    enrolInput: enrolInput,
+    parseEnrolLine: parseEnrolLine,
+    enrolOutcome: enrolOutcome,
+    enrolPhaseText: enrolPhaseText,
+    canCancelEnrol: canCancelEnrol
   }
 }

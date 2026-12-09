@@ -1,0 +1,87 @@
+#!/bin/bash
+
+# omarchy:summary=Add a finger to Touch ID shared with iOS: the iOS passcode on stdin goes to the backend's helper
+# omarchy:args=[--name NAME]
+# omarchy:hidden=true
+
+# Usage: omarchy-touchid-enrol [--name NAME] < passcode-and-cancel
+#
+# With Touch ID shared with iOS (iPadOS on an iPad) a finger is added to
+# iOS's own set: the Secure Enclave takes it only with a token made from the
+# iOS passcode, which fprintd has no way to pass on, so the backend's root
+# helper does the enrolment and writes fprintd's store afterwards.
+#
+# The passcode is never read here. This script only takes a lock and starts
+# the helper, which inherits the same stdin, so the passcode never reaches an
+# argument list, the environment, a log or a file on the way. Stdin carries:
+#
+#   line 1   the passcode, newline-terminated
+#   later    "cancel" and a newline, honoured until the last touch is taken;
+#            keep stdin open to be able to cancel (EOF cancels nothing)
+#
+# Stdout is the helper's, one line per event:
+#
+#   ENROL phase=checking|passcode|touch|saving|writing|confirming|done
+#   ENROL touch=N of=M percent=P guidance=place|lift|hold|none taken=0|1
+#   RESULT enrol=<result> uuid=<hex or -> fingers=N again=now|reboot|ipados detail=<text>
+#
+# Exit codes are the helper's: 0 done, 4 refused or stopped, 5 not shared,
+# 7 wrong passcode (no second try in this boot), 8 unfinished (restart Linux
+# and unlock here before starting iOS), 9 cancelled. Ours, with nothing sent:
+# 3 no backend or no enrolment helper, 75 another Touch ID call is running,
+# 76 Touch ID is not on (the state is not ready).
+#
+# The passcode counts against iOS's own failed-passcode limit. Nothing here
+# retries: one call, one attempt, at most.
+
+set -u
+
+name=()
+if (( $# == 2 )) && [[ $1 == --name && -n $2 && $2 != *$'\n'* && ${#2} -le 127 ]]; then
+  name=(--name "$2")
+elif (( $# != 0 )); then
+  echo "Usage: omarchy-touchid-enrol [--name NAME] < passcode" >&2
+  exit 2
+fi
+
+if [[ -t 0 ]]; then
+  echo "omarchy-touchid-enrol reads the passcode from stdin, not from a terminal" >&2
+  exit 2
+fi
+
+result() {
+  echo "RESULT enrol=$1 uuid=- fingers=$(omarchy-touchid-state fingers 2>/dev/null || echo 0) again=now detail=$2"
+}
+
+helper=$(omarchy-touchid-backend enrol 2>/dev/null) || helper=""
+if [[ -z $helper ]]; then
+  result refused "this device's Touch ID cannot add a finger here"
+  exit 3
+fi
+
+# The same per-user lock as omarchy-touchid-unlock: one Touch ID call at a
+# time. Held on fd 9 while the helper runs as a child (pkexec closes inherited
+# descriptors above 2, so not through exec).
+lock_dir=${XDG_RUNTIME_DIR:-/run/user/$EUID}
+if [[ ! -d $lock_dir || ! -w $lock_dir ]]; then
+  echo "No private runtime directory for the Touch ID lock" >&2
+  exit 4
+fi
+exec 9>"$lock_dir/omarchy-touchid.lock"
+if ! flock -n 9; then
+  result busy "Touch ID is busy"
+  exit 75
+fi
+
+# The helper enrols only once Touch ID is on in this boot; any other time
+# nothing is started and the passcode stays unread on stdin.
+state=$(omarchy-touchid-state state) || true
+if [[ $state != ready ]]; then
+  result refused "Touch ID is not on (${state:-unknown})"
+  exit 76
+fi
+
+# How the helper becomes root: a polkit action of the backend's package for
+# exactly this path (the active local session, no password: the passcode is
+# the authentication).
+pkexec "$helper" ${name[@]+"${name[@]}"}

@@ -81,6 +81,24 @@ Item {
   // Held only between submit and the helper's start, then cleared.
   property string pendingSecret: ""
 
+  // What the step's passcode does: "unlock" turns Touch ID on for this boot,
+  // "enrol" adds a finger to iOS's set (Settings' Add a Fingerprint, or
+  // `omarchy-shell touchid enrol`).
+  property string mode: "unlock"
+  readonly property bool enrolMode: mode === "enrol"
+  // The running enrolment: its phase and last touch, then its RESULT line.
+  property string enrolPhase: ""
+  property var enrolTouch: null
+  property var enrolResult: null
+  property bool enrolFinished: false
+  // After a wrong passcode, a stop or a cancel the backend takes no other
+  // enrolment before a restart; per boot, so a shell restart keeps it.
+  readonly property string enrolBlockedMark: runtimeDir + "/touchid-enrol-blocked"
+  property bool enrolBlocked: false
+  readonly property bool enrolAvailable: TouchIdModel.canEnrol(sharedState, backend, enrolBlocked)
+  // The passcode field and keypad are shown.
+  readonly property bool asking: enrolMode ? (enrolAvailable && !inFlight && !enrolFinished) : viewName === "prompt"
+
   // A text of this plugin, with the device's system named where it says %1.
   function t(key) {
     return TouchIdModel.withSystem(I18n.t(key), systemName)
@@ -90,7 +108,7 @@ Item {
     sharedState = TouchIdModel.parse(text)
     stateReadAtMs = Date.now()
     backoffLeft = TouchIdModel.backoffRemaining(sharedState, stateReadAtMs, stateReadAtMs)
-    if (viewName === "ready" && sheetOpen && !inFlight) closeTimer.restart()
+    if (viewName === "ready" && sheetOpen && !inFlight && !enrolMode) closeTimer.restart()
     if (notifyFailedOnRead) {
       notifyFailedOnRead = false
       notify(root.t("touchid.notifyFailed"), viewName === "failed" ? sharedState.detail : "", true)
@@ -105,11 +123,17 @@ Item {
     handoverOffFile.reload()
   }
 
-  // armNow: a person asked for it (Settings, IPC); otherwise the first tap arms it.
-  function open(armNow) {
+  // armNow: a person asked for it (Settings, IPC); otherwise the first tap
+  // arms it. stepMode: "enrol" to add a finger, else the unlock. A running
+  // enrolment keeps its step.
+  function open(armNow, stepMode) {
     reread()
-    resultMessage = ""
-    resultIsError = false
+    if (!(inFlight && enrolMode)) {
+      mode = stepMode === "enrol" ? "enrol" : "unlock"
+      enrolFinished = false
+      resultMessage = ""
+      resultIsError = false
+    }
     armed = armNow === true
     sheetOpen = true
     Qt.callLater(focusEntry)
@@ -122,6 +146,11 @@ Item {
   }
 
   function close() {
+    // A running enrolment is cancelled (while it still can be), not hidden.
+    if (enrolMode && inFlight) {
+      cancelEnrol()
+      return
+    }
     sheetOpen = false
     armed = false
     keypadText = ""
@@ -183,6 +212,10 @@ Item {
     var secret = lettersMode ? lettersInput.text : keypadText
     keypadText = ""
     lettersInput.text = ""
+    if (enrolMode) {
+      if (armed) startEnrol(secret)
+      return
+    }
     if (!armed || !TouchIdModel.canSubmit(sharedState, inFlight, secret)) return
     handoverAttempt = false
     startAttempt(secret)
@@ -196,6 +229,60 @@ Item {
     pendingSecret = String(secret)
     unlockProc.command = handoverAttempt ? ["omarchy-touchid-unlock", "--handover"] : ["omarchy-touchid-unlock"]
     unlockProc.running = true
+  }
+
+  // An enrolment: the passcode and a newline go to the helper's stdin once it
+  // runs; stdin stays open for "cancel". One try: a wrong passcode closes
+  // enrolment until a restart.
+  function startEnrol(secret) {
+    if (inFlight || enrolProc.running || unlockProc.running) return
+    if (!TouchIdModel.canSubmitEnrol(sharedState, backend, enrolBlocked, inFlight, secret)) return
+    var input = TouchIdModel.enrolInput(secret)
+    if (input.length === 0) return
+    inFlight = true
+    enrolPhase = "checking"
+    enrolTouch = null
+    enrolResult = null
+    resultMessage = ""
+    resultIsError = false
+    pendingSecret = input
+    enrolProc.running = true
+  }
+
+  function cancelEnrol() {
+    if (!enrolProc.running || !TouchIdModel.canCancelEnrol(enrolPhase)) return
+    enrolProc.write("cancel\n")
+  }
+
+  function handleEnrolLine(line) {
+    var e = TouchIdModel.parseEnrolLine(line)
+    if (!e) return
+    if (e.kind === "phase") enrolPhase = e.phase
+    else if (e.kind === "touch") { enrolPhase = "touch"; enrolTouch = e }
+    else if (e.kind === "result") enrolResult = e
+  }
+
+  function finishEnrol(exitCode) {
+    inFlight = false
+    pendingSecret = ""
+    enrolFinished = true
+    var out = TouchIdModel.enrolOutcome(exitCode, enrolResult)
+    if (out.blockedThisBoot) {
+      enrolBlocked = true
+      mark(enrolBlockedMark)
+    }
+    var text = root.t(out.message)
+    if (out.startSystemFirst && !out.unfinished) text += " " + root.t("touchid.enrolStartSystem")
+    if (out.error && out.detail.length > 0 && !out.unfinished) text += " (" + out.detail + ")"
+    // Shown in the step even when it was closed meanwhile.
+    if (!sheetOpen && !screenLocked) { sheetOpen = true; armed = true }
+    resultMessage = text
+    resultIsError = out.error
+    // The write of iOS's files did not finish: that must not be missed.
+    if (out.unfinished) notify(root.t("touchid.enrolUnfinishedTitle"), root.t("touchid.enrolUnfinished"), true)
+    enrolPhase = ""
+    enrolTouch = null
+    reread()
   }
 
   function finishAttempt(exitCode, output) {
@@ -286,6 +373,19 @@ Item {
   }
 
   function statusLine() {
+    if (enrolMode) {
+      if (inFlight) {
+        var key = TouchIdModel.enrolPhaseText(enrolPhase, enrolTouch)
+        return enrolTouch && enrolPhase === "touch" && enrolTouch.of > 0
+          ? root.t(key) + " " + I18n.t("touchid.enrolCount").arg(I18n.formatNumber(enrolTouch.n)).arg(I18n.formatNumber(enrolTouch.of))
+          : root.t(key)
+      }
+      if (enrolFinished) return ""
+      if (enrolAvailable) return root.t("touchid.enrolEnterPasscode")
+      if (enrolBlocked) return root.t("touchid.enrolRestart")
+      if (viewName === "ready") return root.t("touchid.enrolUnsupported")
+      return root.t("touchid.enrolNotReady")
+    }
     switch (viewName) {
       case "starting": return root.t("touchid.starting")
       case "prompt": return root.t("touchid.enterPasscode")
@@ -362,6 +462,26 @@ Item {
     onLoaded: root.handoverOffPresent = true
     onLoadFailed: root.handoverOffPresent = false
     onFileChanged: reload()
+  }
+
+  FileView {
+    path: root.enrolBlockedMark
+    printErrors: false
+    onLoaded: root.enrolBlocked = true
+  }
+
+  // An enrolment: stdout line by line (ENROL and RESULT lines), stdin kept
+  // open after the passcode for "cancel".
+  Process {
+    id: enrolProc
+    command: ["omarchy-touchid-enrol"]
+    stdinEnabled: true
+    stdout: SplitParser { onRead: function(line) { root.handleEnrolLine(line) } }
+    onStarted: {
+      write(root.pendingSecret)
+      root.pendingSecret = ""
+    }
+    onExited: function(exitCode) { root.finishEnrol(exitCode) }
   }
 
   Process {
@@ -482,7 +602,7 @@ Item {
           horizontalAlignment: Text.AlignHCenter
           textFormat: Text.PlainText
           wrapMode: Text.WordWrap
-          text: root.t("touchid.title")
+          text: root.enrolMode ? root.t("touchid.enrolTitle") : root.t("touchid.title")
           color: Commons.Color.lock.text
           font.family: Style.font.family
           font.pixelSize: Style.font.heading
@@ -502,7 +622,7 @@ Item {
 
         Text {
           width: parent.width
-          visible: root.viewName === "failed" && root.sharedState.detail.length > 0
+          visible: !root.enrolMode && root.viewName === "failed" && root.sharedState.detail.length > 0
           horizontalAlignment: Text.AlignHCenter
           textFormat: Text.PlainText
           wrapMode: Text.WordWrap
@@ -527,7 +647,8 @@ Item {
 
         Text {
           width: parent.width
-          visible: root.viewName === "prompt" || root.viewName === "noRetry" || root.viewName === "backoff"
+          visible: root.enrolMode ? root.asking
+            : (root.viewName === "prompt" || root.viewName === "noRetry" || root.viewName === "backoff")
           horizontalAlignment: Text.AlignHCenter
           textFormat: Text.PlainText
           wrapMode: Text.WordWrap
@@ -539,12 +660,27 @@ Item {
           font.pixelSize: Style.font.bodySmall
         }
 
+        // An enrolment's touches: how far it got.
+        Rectangle {
+          width: parent.width
+          height: Style.space(6)
+          radius: height / 2
+          visible: root.enrolMode && root.inFlight && root.enrolPhase === "touch"
+          color: Util.alpha(Commons.Color.lock.text, 0.18)
+          Rectangle {
+            width: parent.width * Math.max(0, Math.min(100, root.enrolTouch ? root.enrolTouch.percent : 0)) / 100
+            height: parent.height
+            radius: parent.radius
+            color: Commons.Color.lock.text
+          }
+        }
+
         // The entered digits as dots, in the lock's field; nothing of the
         // passcode itself.
         BorderSurface {
           width: parent.width
           height: Style.space(sheet.phone ? 52 : 60)
-          visible: root.viewName === "prompt"
+          visible: root.asking
           color: Commons.Color.lock.background
           borderSpec: Border.surfaceSpec("lock", "border-active", Commons.Color.lock.borderActive, 3, "border-alpha")
           radius: Style.cornerRadius
@@ -593,7 +729,7 @@ Item {
         // The lock's keypad: bare digits, a faint square when pressed.
         Grid {
           id: keypad
-          visible: root.viewName === "prompt" && !root.lettersMode
+          visible: root.asking && !root.lettersMode
           anchors.horizontalCenter: parent.horizontalCenter
           columns: 3
           rowSpacing: Style.space(sheet.phone ? 8 : 10)
@@ -640,7 +776,7 @@ Item {
           spacing: Style.space(8)
 
           Button {
-            visible: root.viewName === "prompt"
+            visible: root.asking
             foreground: Commons.Color.lock.text
             text: root.lettersMode ? root.t("touchid.useNumbers") : root.t("touchid.useLetters")
             onClicked: {
@@ -651,16 +787,25 @@ Item {
               Qt.callLater(root.focusEntry)
             }
           }
+          // An enrolment cannot be left while it runs: until the last touch
+          // it can be cancelled, after that it finishes by itself.
           Button {
+            visible: !(root.enrolMode && root.inFlight)
             foreground: Commons.Color.lock.text
-            text: root.viewName === "prompt" ? root.t("touchid.notNow") : root.t("touchid.close")
+            text: root.asking ? root.t("touchid.notNow") : root.t("touchid.close")
             onClicked: root.close()
           }
           Button {
-            visible: root.viewName === "prompt"
+            visible: root.enrolMode && root.inFlight && TouchIdModel.canCancelEnrol(root.enrolPhase)
+            foreground: Commons.Color.lock.text
+            text: root.t("touchid.enrolCancel")
+            onClicked: root.cancelEnrol()
+          }
+          Button {
+            visible: root.asking || (!root.enrolMode && root.viewName === "prompt")
             bordered: true
             foreground: Commons.Color.lock.text
-            text: root.inFlight ? root.t("touchid.checking") : root.t("touchid.turnOn")
+            text: root.inFlight ? root.t("touchid.checking") : (root.enrolMode ? root.t("touchid.enrolAdd") : root.t("touchid.turnOn"))
             onClicked: {
               root.arm()
               root.submitFromSheet()
@@ -686,6 +831,12 @@ Item {
       return "ok"
     }
 
+    // Opens the step to add a finger (it asks for the passcode itself).
+    function enrol(): string {
+      root.open(true, "enrol")
+      return "ok"
+    }
+
     function status(): string {
       return JSON.stringify({
         state: root.sharedState.state,
@@ -696,7 +847,12 @@ Item {
         offered: root.offered,
         forwarded: root.forwarded,
         handover: root.handoverOn,
-        lockNotice: root.lockNoticeKey
+        lockNotice: root.lockNoticeKey,
+        backend: root.backend.name,
+        system: root.systemName,
+        canEnrol: root.enrolAvailable,
+        enrolBlocked: root.enrolBlocked,
+        enrolPhase: root.enrolPhase
       })
     }
   }
