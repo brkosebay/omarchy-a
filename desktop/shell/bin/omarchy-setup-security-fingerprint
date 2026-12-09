@@ -56,6 +56,134 @@ EOF
   fi
 }
 
+# Touch ID shared with iOS: Linux uses iOS's fingers and cannot enroll,
+# rename or delete one (the kernel refuses), so there is no enrollment here.
+# This shows the state, asks for the iOS passcode when Touch ID waits for
+# it, and turns fingerprint unlock (lock screen, sudo, polkit) on or off.
+# What the device's own system is called in these texts: iPadOS or iOS.
+touchid_system=$(omarchy-touchid-backend system 2>/dev/null) || touchid_system=iOS
+
+touchid_state_text() {
+  case $1 in
+    off) echo "Off: not shared with ${touchid_system} in this boot" ;;
+    preparing) echo "Starting (about a minute after a restart)" ;;
+    needs-passcode) echo "Waiting for the ${touchid_system} passcode" ;;
+    unlocking) echo "Turning on" ;;
+    ready) echo "On" ;;
+    wrong-passcode) echo "The last passcode was wrong" ;;
+    backoff) echo "${touchid_system} asks to wait before the next try" ;;
+    failed) echo "Could not start; restart to try again" ;;
+    *) echo "Unknown" ;;
+  esac
+}
+
+touchid_passcode_offered() {
+  local state retries
+  state=$(omarchy-touchid-state state) || true
+  retries=$(omarchy-touchid-state retries_allowed) || true
+  [[ $state == needs-passcode || ( $state == wrong-passcode && $retries == 1 ) ]]
+}
+
+# The lock plugin's passcode step when the shell answers; otherwise right here. The passcode is
+# read silently and goes to the helper on stdin through a builtin printf, so
+# it never shows up in a process's arguments or environment. Never retried.
+touchid_enter_passcode() {
+  local passcode status
+  if [[ $(omarchy-shell touchid open 2>/dev/null) == "ok" ]]; then
+    echo "The passcode step is open on the desktop."
+    return 0
+  fi
+  echo "Each try counts against ${touchid_system}'s own failed-passcode limit. Nothing is retried for you."
+  IFS= read -rs -p "${touchid_system} passcode (empty to cancel): " passcode || passcode=
+  echo
+  if [[ -z $passcode ]]; then
+    echo "Nothing was sent."
+    return 0
+  fi
+  echo "Turning on Touch ID. This can take about 20 seconds..."
+  status=0
+  printf '%s' "$passcode" | omarchy-touchid-unlock >/dev/null 2>&1 || status=$?
+  passcode=
+  unset passcode
+  case $status in
+    0) echo -e "\e[32mTouch ID is on.\e[0m" ;;
+    7) echo -e "\e[31mThat passcode was wrong.\e[0m" ;;
+    5) echo -e "\e[31mTouch ID sharing with ${touchid_system} is not turned on for this device.\e[0m" ;;
+    75) echo -e "\e[33mTouch ID is already being turned on.\e[0m" ;;
+    76) echo -e "\e[33mTouch ID is not waiting for the passcode now. Nothing was sent.\e[0m" ;;
+    *) echo -e "\e[31mTouch ID could not be turned on. Nothing more is tried.\e[0m" ;;
+  esac
+}
+
+touchid_shared_settings() {
+  local state fingers failed detail choice pam same_pin apply_lock
+  apply_lock=${OMARCHY_PATH:+$OMARCHY_PATH/bin/}omarchy-apply-lock
+  while true; do
+    state=$(omarchy-touchid-state state) || true
+    fingers=$(omarchy-touchid-state fingers) || true
+    failed=$(omarchy-touchid-state failed_attempts) || true
+    detail=$(omarchy-touchid-state detail) || true
+    [[ -f /etc/pam.d/omarchy-lock-fingerprint ]] && pam=on || pam=off
+    # On by default; the off flag is written by the person or after the PIN
+    # turned out not to be the iOS passcode.
+    omarchy-toggle-enabled touchid-same-pin-off && same_pin=off || same_pin=on
+
+    echo -e "\e[32mTouch ID is shared with ${touchid_system}.\e[0m"
+    echo "Fingers are managed in ${touchid_system} (Settings, Touch ID & Passcode)."
+    echo "Linux reads them again at every restart."
+    echo
+    echo "  Touch ID:            $(touchid_state_text "$state")"
+    [[ $state == failed && -n $detail ]] && echo "  Reason:              $detail"
+    [[ $state == ready ]] && echo "  Fingers:             $fingers"
+    (( failed > 0 )) && echo "  Failed attempts:     $failed (shared with ${touchid_system})"
+    if [[ $state == backoff ]]; then
+      echo "  Wait:                $(omarchy-touchid-state backoff_seconds || true) seconds"
+    fi
+    echo "  Fingerprint unlock:  $pam (lock screen, sudo, polkit)"
+    echo "  Same PIN:            $same_pin"
+    echo
+
+    [[ -t 0 ]] || return 0
+
+    touchid_passcode_offered && echo "  p) Enter the ${touchid_system} passcode"
+    if [[ $pam == on ]]; then echo "  f) Turn fingerprint unlock off"; else echo "  f) Turn fingerprint unlock on"; fi
+    if [[ $same_pin == on ]]; then
+      echo "  s) Turn off \"Use my screen lock PIN as the ${touchid_system} passcode\""
+      echo "     After a restart the lock screen hands the PIN it accepted to ${touchid_system} once,"
+      echo "     to turn on Touch ID. A mistyped PIN is never sent. If the PIN is not the"
+      echo "     ${touchid_system} passcode, that one try counts, this turns itself off and you are"
+      echo "     asked for the ${touchid_system} passcode instead."
+    else
+      echo "  s) Turn on \"Use my screen lock PIN as the ${touchid_system} passcode\""
+      echo "     Off: after a restart you are asked for the ${touchid_system} passcode after unlocking."
+    fi
+    echo "  q) Done"
+    read -r -p "> " choice || return 0
+    echo
+    case $choice in
+      p) touchid_passcode_offered && touchid_enter_passcode ;;
+      f)
+        if [[ $pam == on ]]; then
+          omarchy-remove-security-fingerprint || true
+        else
+          { setup_pam_config && "$apply_lock" --fingerprint on; } || echo -e "\e[31mFingerprint unlock could not be turned on.\e[0m"
+        fi
+        ;;
+      s) omarchy-toggle-touchid-same-pin ;;
+      q | "") return 0 ;;
+    esac
+    echo
+  done
+}
+
+# A device with a Touch ID backend never takes the enrollment below: its
+# fingers are iOS's, and the packages it would install (libfprint-git) would
+# replace the backend's own libfprint driver.
+if omarchy-touchid-backend >/dev/null 2>&1; then
+  touchid_shared_settings
+  exit 0
+fi
+
 # A property of fprintd's default reader, such as its name or scan-type ("press"
 # for a sensor that takes separate touches, "swipe" for one that reads a moving
 # finger). Empty when fprintd can't be asked.

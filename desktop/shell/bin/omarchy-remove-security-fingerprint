@@ -67,6 +67,20 @@ if ! sudo -n true 2>/dev/null && ! sudo -v; then
   echo -e "\e[31mRemoving fingerprint authentication needs administrator rights.\e[0m"
   exit 1
 fi
+# Touch ID shared with iOS (a Touch ID backend): the fingers belong to iOS,
+# and the kernel refuses to delete them, so only fingerprint unlock is turned
+# off. The prints fprintd keeps for them, the packages (the backend's own
+# libfprint driver among them) and the reader stay, so turning it on again
+# needs nothing more than the settings entry.
+if omarchy-touchid-backend >/dev/null 2>&1; then
+  remove_pam_config
+  remove_lock_fingerprint_pam
+  remove_resume_hook
+  touchid_system=$(omarchy-touchid-backend system 2>/dev/null) || touchid_system=iOS
+  echo -e "\e[32mFingerprint unlock is off. Your fingers stay in ${touchid_system} (Settings, Touch ID & Passcode).\e[0m"
+  exit 0
+fi
+
 # fprintd finds no reader when it is off or unplugged: then nothing could be
 # deleted from it, which is said plainly rather than as a failure.
 if omarchy-cmd-present fprintd-delete && ! delete_output=$(sudo fprintd-delete "$fingerprint_user" 2>&1); then

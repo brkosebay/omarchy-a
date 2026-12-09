@@ -1,6 +1,7 @@
 #!/bin/bash
 
 # omarchy:summary=Configure Quickshell lock screen authentication
+# omarchy:args=[--fingerprint on|off]
 # omarchy:requires-sudo=true
 # omarchy:hidden=true
 
@@ -10,6 +11,20 @@ set -e
 # so optional commands never fall through to a user-writable directory.
 if (( EUID == 0 )); then
   export PATH=/usr/share/omarchy/bin:/usr/local/bin:/usr/bin:/bin
+fi
+# sudo resets the environment, so a root caller may not have it.
+OMARCHY_PATH=${OMARCHY_PATH:-/usr/share/omarchy}
+
+# --fingerprint on|off states the lock screen's fingerprint choice outright.
+# Without it the choice follows fprintd's list of enrolled fingers, except with
+# Touch ID shared with iOS: there fprintd lists no fingers until the iOS
+# passcode is entered in this boot, so the existing choice is kept.
+fingerprint_choice=
+if (( $# == 2 )) && [[ $1 == --fingerprint && ( $2 == on || $2 == off ) ]]; then
+  fingerprint_choice=$2
+elif (( $# != 0 )); then
+  echo "Usage: omarchy-apply-lock [--fingerprint on|off]" >&2
+  exit 2
 fi
 
 target_user=${OMARCHY_INSTALL_USER:-${SUDO_USER:-}}
@@ -63,14 +78,7 @@ resume_hook_dst=/usr/lib/systemd/system-sleep/fprintd-resume
 stop_timeout_src="$OMARCHY_PATH/default/systemd/system/fprintd.service.d/10-stop-timeout.conf"
 stop_timeout_dst=/etc/systemd/system/fprintd.service.d/10-stop-timeout.conf
 
-# Keep the privileged probe pinned to /usr/bin; failure is not empty enrollment.
-if [[ -x /usr/bin/fprintd-list ]]; then
-  fingerprint_status=$(/usr/bin/fprintd-list "$target_user" 2>&1 || true)
-else
-  fingerprint_status="no"
-fi
-
-if grep -qE '^[[:space:]]*-[[:space:]]*#[0-9]+:' <<< "$fingerprint_status"; then
+install_lock_fingerprint() {
   echo "Configuring lock screen fingerprint authentication..."
   as_root install -Dm755 -o root -g root "$resume_hook_src" "$resume_hook_dst"
   as_root install -Dm644 -o root -g root "$stop_timeout_src" "$stop_timeout_dst"
@@ -80,7 +88,9 @@ if grep -qE '^[[:space:]]*-[[:space:]]*#[0-9]+:' <<< "$fingerprint_status"; then
 auth       required                    pam_fprintd.so
 account    include                     system-local-login
 EOF
-elif [[ $fingerprint_status == "no" ]] || grep -qi 'has no fingers enrolled' <<< "$fingerprint_status"; then
+}
+
+remove_lock_fingerprint() {
   as_root rm -f /etc/pam.d/omarchy-lock-fingerprint "$resume_hook_dst"
   # Only reload when something was there: this branch also runs in the
   # install chroot, where there is no systemd to reload.
@@ -89,8 +99,30 @@ elif [[ $fingerprint_status == "no" ]] || grep -qi 'has no fingers enrolled' <<<
     as_root rmdir --ignore-fail-on-non-empty "$(dirname "$stop_timeout_dst")"
     as_root systemctl daemon-reload
   fi
+}
+
+if [[ $fingerprint_choice == on ]]; then
+  install_lock_fingerprint
+elif [[ $fingerprint_choice == off ]]; then
+  remove_lock_fingerprint
+elif omarchy-touchid-backend >/dev/null 2>&1; then
+  touchid_system=$(omarchy-touchid-backend system 2>/dev/null) || touchid_system=iOS
+  echo "Touch ID is shared with ${touchid_system}; keeping the lock screen's fingerprint setting."
 else
-  echo "Could not check fingerprint enrollment; keeping the existing configuration." >&2
+  # Keep the privileged probe pinned to /usr/bin; failure is not empty enrollment.
+  if [[ -x /usr/bin/fprintd-list ]]; then
+    fingerprint_status=$(/usr/bin/fprintd-list "$target_user" 2>&1 || true)
+  else
+    fingerprint_status="no"
+  fi
+
+  if grep -qE '^[[:space:]]*-[[:space:]]*#[0-9]+:' <<< "$fingerprint_status"; then
+    install_lock_fingerprint
+  elif [[ $fingerprint_status == "no" ]] || grep -qi 'has no fingers enrolled' <<< "$fingerprint_status"; then
+    remove_lock_fingerprint
+  else
+    echo "Could not check fingerprint enrollment; keeping the existing configuration." >&2
+  fi
 fi
 
 # omarchy-shell can't reach a running shell during chroot install. The echo
