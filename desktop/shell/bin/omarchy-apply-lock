@@ -26,9 +26,24 @@ as_root() {
   fi
 }
 
+# An Orchard install checks a 6-digit PIN here (pam_exec with
+# /usr/lib/orchard/pin-check, written by the installer, which writes the same
+# check to /etc/pam.d/greetd). Replacing that with the account-password check
+# below would lock the PIN out of its own screen. This is the only place the
+# fingerprint commands write the password service; greetd's is never touched,
+# and the lock's fingerprint service (omarchy-lock-fingerprint) is a separate
+# file next to it. A test reads a fake copy; root always reads the real one.
+lock_password_pam=/etc/pam.d/omarchy-lock-password
+lock_password_pam_read=$lock_password_pam
+if (( EUID != 0 )) && [[ -n ${OMARCHY_TEST_LOCK_PASSWORD_PAM:-} ]]; then
+  lock_password_pam_read=$OMARCHY_TEST_LOCK_PASSWORD_PAM
+fi
+if grep -qs '/usr/lib/orchard/pin-check' "$lock_password_pam_read"; then
+  echo "Keeping the installer's lock screen PIN check."
+else
 echo "Configuring lock screen password authentication..."
 
-as_root tee /etc/pam.d/omarchy-lock-password >/dev/null <<'EOF'
+as_root tee "$lock_password_pam" >/dev/null <<'EOF'
 #%PAM-1.0
 auth       required                    pam_faillock.so preauth silent deny=10 unlock_time=120
 -auth      [success=2 default=ignore]  pam_systemd_home.so
@@ -39,6 +54,7 @@ auth       required                    pam_env.so
 auth       required                    pam_faillock.so authsucc
 account    include                     system-local-login
 EOF
+fi
 
 # Install resume recovery alongside fingerprint PAM, so setup and upgrades
 # cannot leave one configured without the other.
