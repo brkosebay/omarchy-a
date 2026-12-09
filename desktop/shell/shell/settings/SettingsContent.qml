@@ -235,7 +235,8 @@ Item {
       if (currentPage.kind === "native") {
         if (currentPage.title) return currentPage.title
         if (currentPage.titleKey) return win.t(currentPage.titleKey)
-        var nativeEntry = { theme: "appearance.theme", background: "appearance.background", icons: "appearance.icons" }[currentPage.page]
+        var nativeEntry = { theme: "appearance.theme", background: "appearance.background", icons: "appearance.icons",
+                            touchid: "setup.security.fingerprint" }[currentPage.page]
         return nativeEntry && ctx.items[nativeEntry] ? ctx.items[nativeEntry].label : currentPage.page
       }
       var e = ctx.items[currentPage.id]
@@ -770,7 +771,8 @@ Item {
               readonly property string pageFile: ({
                 theme: "Theme", background: "Background", icons: "Icons", about: "About",
                 wifi: "Wifi", wifinetwork: "WifiNetwork", bluetooth: "Bluetooth", sound: "Sound",
-                display: "Display", datetime: "DateTime", timezone: "Timezone", shortcuts: "Shortcuts"
+                display: "Display", datetime: "DateTime", timezone: "Timezone", shortcuts: "Shortcuts",
+                touchid: "TouchId"
               })[win.nativePage] || ""
               asynchronous: true
               visible: !!item

@@ -180,7 +180,7 @@ var SECTIONS = [
       { label: "settings.signIn", rows: [
         { entry: "update.password.user" },
         { entry: "update.password.drive" },
-        { entry: "setup.security.fingerprint" },
+        { entry: "setup.security.fingerprint", page: "touchid" },
         { entry: "setup.security.fido2" },
         { entry: "setup.security.passwordless-sudo" }
       ] },
